@@ -21,7 +21,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
 # Ensure PROJ environment points to rasterio's bundled database to avoid third-party GIS conflicts
-for _p in site.getsitepackages():
+_proj_search_roots = list(site.getsitepackages())
+try:
+    _usr_sp = site.getusersitepackages()
+    if _usr_sp:
+        _proj_search_roots.append(_usr_sp)
+except Exception:
+    pass
+for _p in _proj_search_roots:
     _cand = os.path.join(_p, 'rasterio', 'proj_data')
     if os.path.exists(_cand):
         os.environ['PROJ_DATA'] = _cand
@@ -57,6 +64,7 @@ from maxent import (
     find_maxent_jar,
     check_java_runtime,
     generate_synthetic_landscape,
+    inspect_raster_headers,
     load_raster_layers,
     extract_values_at_points,
     sample_background_from_rasters,
@@ -64,6 +72,15 @@ from maxent import (
     export_geotiff,
     export_ascii_grid_bytes,
     create_export_zip_bundle,
+    detect_coordinate_schema,
+    normalize_occurrence_coordinates,
+    suggest_coordinate_fixes,
+    detect_utm_zone,
+    format_crs_label,
+    get_crs_wkt,
+    is_geographic_crs,
+    epsg_to_utm_info,
+    transform_extent_to_wgs84,
     plot_model_diagnostics,
     plot_response_curves,
     plot_spatial_prediction,
@@ -78,7 +95,11 @@ from maxent import (
     export_official_response_curves_report,
     export_occurrence_predictions_report,
     export_execution_logs_report,
-    export_comprehensive_report
+    export_comprehensive_report,
+    export_scopus_publication,
+    CANONICAL_REFERENCES,
+    format_all_references,
+    export_bibtex_string
 )
 from maxent.plotly_viz import (
     plot_plotly_roc,
@@ -208,6 +229,93 @@ def safe_render_df(df):
             st.dataframe(df)
 
 
+def _read_occurrence_csv(file_obj) -> pd.DataFrame:
+    """Read an occurrence CSV with UTF-8 BOM handling and delimiter fallback (comma/semicolon/tab)."""
+    if hasattr(file_obj, 'seek'):
+        file_obj.seek(0)
+    df = pd.read_csv(file_obj, encoding='utf-8-sig')
+    if df.shape[1] == 1:
+        for sep in (';', '\t'):
+            try:
+                if hasattr(file_obj, 'seek'):
+                    file_obj.seek(0)
+                cand = pd.read_csv(file_obj, encoding='utf-8-sig', sep=sep)
+                if cand.shape[1] > 1:
+                    return cand
+            except Exception:
+                continue
+    return df
+
+
+def _format_bbox(ext: Optional[List[float]], precision: int = 4) -> str:
+    """Format [xmin, xmax, ymin, ymax] bounding box cleanly."""
+    if not ext or len(ext) != 4:
+        return "N/A"
+    return f"X: [{ext[0]:.{precision}f}, {ext[1]:.{precision}f}], Y: [{ext[2]:.{precision}f}, {ext[3]:.{precision}f}]"
+
+
+def _build_no_points_diagnostic(
+    diag: Dict[str, Any],
+    raster_crs_label: str,
+    effective_mode: str,
+    sel_lat: Optional[str],
+    sel_lon: Optional[str],
+    coord_info: Dict[str, Any],
+    raster_is_projected: bool,
+) -> str:
+    """Build a clear, actionable diagnostic message when 0 presence points are extracted."""
+    total_rows = diag.get('total_input_rows', 0)
+    valid_rows = diag.get('valid_coord_rows', 0)
+    invalid_rows = diag.get('invalid_coord_rows', 0)
+    in_bounds = diag.get('in_bounds_count', 0)
+    out_of_bounds = diag.get('out_of_bounds_count', 0)
+    nodata_cnt = diag.get('nodata_omitted_count', 0)
+    nodata_by_layer = diag.get('nodata_by_layer', {})
+
+    lines = []
+    if valid_rows == 0:
+        lines.append(
+            f"Could not parse any valid coordinates from columns **`{sel_lon}`** / **`{sel_lat}`** "
+            f"(mode: `{effective_mode.upper()}`, {total_rows} row(s) read, {invalid_rows} invalid)."
+        )
+        lines.append("Check that the correct Longitude/Easting and Latitude/Northing columns are selected and match the chosen coordinate format.")
+    elif in_bounds > 0 and nodata_cnt == in_bounds:
+        lines.append(
+            f"All **{in_bounds}** in-bounds presence point(s) fell inside the aligned raster bounding box "
+            f"({raster_crs_label}), but landed on **NoData / NaN** cells."
+        )
+        if nodata_by_layer:
+            layer_summary = ", ".join(f"`{k}` ({v})" for k, v in nodata_by_layer.items())
+            lines.append(f"**NoData counts by layer:** {layer_summary}")
+        lines.append("Inspect the raster alignment diagnostic report above (e.g., try switching alignment extent from `intersection` to `reference` or check missing-value masks).")
+    else:
+        lines.append(
+            f"No presence points fell within the spatial bounding box of the aligned rasters (`{raster_crs_label}`)."
+        )
+        lines.append(
+            f"- **Selected columns:** X/Lon/Easting = `{sel_lon}`, Y/Lat/Northing = `{sel_lat}` | "
+            f"**Mode:** `{effective_mode.upper()}` | **Valid rows:** `{valid_rows}/{total_rows}`"
+            + (f" | **Out of bounds:** `{out_of_bounds}`" if out_of_bounds else "")
+            + (f" | **On NoData:** `{nodata_cnt}`" if nodata_cnt else "")
+        )
+        if coord_info.get('utm_label'):
+            lines.append(f"- **Interpreted UTM Zone:** `{coord_info['utm_label']}` ({coord_info.get('zone_source', 'auto')})")
+        pts_wgs = diag.get('points_extent_input')
+        r_wgs = diag.get('raster_extent_wgs84')
+        pts_rc = diag.get('points_extent_raster_crs')
+        r_rc = diag.get('raster_extent_raster_crs')
+        lines.append(f"- **Occurrence bounds (WGS84 °):** `{_format_bbox(pts_wgs, 4)}`")
+        lines.append(f"- **Aligned raster bounds (WGS84 °):** `{_format_bbox(r_wgs, 4)}`")
+        if raster_is_projected:
+            lines.append(f"- **Occurrence bounds ({raster_crs_label}):** `{_format_bbox(pts_rc, 1)}`")
+            lines.append(f"- **Aligned raster bounds ({raster_crs_label}):** `{_format_bbox(r_rc, 1)}`")
+        lines.append(
+            "Verify your occurrence coordinate format (WGS84 decimal degrees/DMS vs UTM Easting/Northing), "
+            "column order (Lon/Lat or Easting/Northing), and UTM zone/hemisphere."
+        )
+    return "\n\n".join(lines)
+
+
 def main():
     # --- ENVIRONMENT DETECTION ---
     java_status = check_java_runtime()
@@ -215,7 +323,7 @@ def main():
 
     # Title & Header
     st.markdown('<div class="main-title">🌍 MaxEnt Studio Pro</div>', unsafe_allow_html=True)
-    st.markdown('<div class="subtitle">Next-Generation Ecological Niche & Species Geographic Distribution Modeling Suite</div>', unsafe_allow_html=True)
+    st.markdown('<div class="subtitle">Next-Generation Archaeological, Ecological & Species Geographic Distribution Modeling Suite</div>', unsafe_allow_html=True)
     st.markdown('<div class="credits-banner">✨ <b>Concept & Design by K S Chandra 2026</b> &nbsp;(Source: MaxEnt Java App)</div>', unsafe_allow_html=True)
 
     # Badges
@@ -409,13 +517,54 @@ def main():
             st.sidebar.error("⚠️ 64-bit Java runtime not found in system PATH. Install Java or switch to the Native Python engine.")
 
     st.sidebar.markdown("---")
-    st.sidebar.header("🏷️ Target Species")
+    st.sidebar.header("🏷️ Target Site / Species")
     species_label = st.sidebar.text_input(
-        "Target Species Name",
+        "Target Site / Species Name",
         value="",
-        placeholder="e.g., Panthera tigris (leave blank to auto-detect)",
-        help="Leave blank to automatically detect species name from your data, or enter a custom name manually."
+        placeholder="e.g., Harappan Site / Panthera tigris (leave blank to auto-detect)",
+        help="Leave blank to automatically detect site or species name from your data, or enter a custom name manually."
     )
+
+    with st.sidebar.expander("✍️ Author & Publication Metadata", expanded=False):
+        st.caption("Insert manuscript author details for Scopus-ready A4 PDF & Word (.docx) publications and reports.")
+        meta_title = st.text_input("Manuscript Title", value="", placeholder="Leave blank to auto-generate from species/site", key="meta_title")
+        meta_running = st.text_input("Short Running Title", value="", placeholder="Short header title (optional)", key="meta_running")
+        meta_authors = st.text_input("Corresponding Author", value="K. S. Chandra", placeholder="e.g., K. S. Chandra", key="meta_authors")
+        meta_coauthors = st.text_input("Co-Authors (Optional)", value="", placeholder="e.g., A. Researcher, B. Scientist", key="meta_coauthors")
+        meta_affil = st.text_input("Primary Affiliation", value="Department of Ecological & Geospatial Modeling, Research Institute", key="meta_affil")
+        meta_coaffil = st.text_input("Secondary Affiliation(s) (Optional)", value="", placeholder="Additional institution(s)", key="meta_coaffil")
+        meta_email = st.text_input("Corresponding Email", value="", placeholder="author@institution.edu", key="meta_email")
+        meta_orcid = st.text_input("ORCID iD", value="", placeholder="0000-0000-0000-0000", key="meta_orcid")
+        meta_journal = st.text_input("Target Journal / Venue", value="Ecological Modelling", placeholder="e.g., Ecological Modelling / JAS", key="meta_journal")
+        meta_type = st.selectbox(
+            "Manuscript Type",
+            ["Original Research Article", "Software & Methods Article", "Technical Note", "Short Communication"],
+            index=0,
+            key="meta_type"
+        )
+        meta_keywords = st.text_input("Keywords (comma-separated)", value="", placeholder="Leave blank for auto-generated keywords", key="meta_keywords")
+        meta_abstract = st.text_area("Custom Abstract (Optional)", value="", placeholder="Leave blank to auto-synthesize quantitative abstract from model results", height=80, key="meta_abstract")
+        meta_funding = st.text_input("Funding Statement", value="This research received no external funding.", key="meta_funding")
+        meta_ack = st.text_input("Acknowledgments (Optional)", value="", placeholder="Optional acknowledgments", key="meta_ack")
+        meta_custom_refs = st.text_area("Additional References (Optional, 1 per line)", value="", placeholder="Author, A. (Year). Title. Journal, Vol(Issue), Pages.", height=70, key="meta_custom_refs")
+
+    author_meta = {
+        "title": meta_title,
+        "running_title": meta_running,
+        "authors": meta_authors,
+        "co_authors": meta_coauthors,
+        "affiliation": meta_affil,
+        "co_affiliation": meta_coaffil,
+        "email": meta_email,
+        "orcid": meta_orcid,
+        "journal": meta_journal,
+        "manuscript_type": meta_type,
+        "keywords": meta_keywords,
+        "abstract": meta_abstract,
+        "funding": meta_funding,
+        "acknowledgments": meta_ack,
+        "custom_references": meta_custom_refs,
+    }
 
     st.sidebar.markdown("---")
     st.sidebar.header("🎛️ 3. Parameters & Presets")
@@ -480,14 +629,92 @@ def main():
             help="Default basemaps (OpenStreetMap, USGS Topo, USGS Satellite, OpenTopoMap) are 100% keyless and immune to 403 Forbidden errors. Enter an ArcGIS API key only if you wish to use authenticated Esri layers."
         )
 
+    with st.sidebar.expander("🌐 Coordinate System (UTM) & Auto-Align Rasters", expanded=False):
+        target_crs_choice = st.selectbox(
+            "Target modeling CRS",
+            options=[
+                "Keep reference raster CRS",
+                "WGS84 (EPSG:4326) — Web maps & global",
+                "Auto-detect UTM zone (metric grid)",
+                "Custom EPSG code"
+            ],
+            index=0,
+            key="target_crs_choice",
+            help="Reproject and align all raster layers into a single CRS. 'Auto-detect UTM zone' computes the optimal UTM zone from the study area centroid."
+        )
+        custom_epsg_val = None
+        if target_crs_choice == "Custom EPSG code":
+            custom_epsg_val = st.number_input(
+                "Custom EPSG code",
+                min_value=1000,
+                max_value=99999,
+                value=32643,
+                step=1,
+                key="custom_epsg_val",
+                help="Examples: 32643 = UTM 43N, 32718 = UTM 18S, 4326 = WGS84"
+            )
+
+        align_mode_choice = st.selectbox(
+            "Raster alignment extent",
+            options=[
+                "reference — Snap to reference layer",
+                "intersection — Common overlap only",
+                "union — Full combined extent"
+            ],
+            index=0,
+            key="align_mode_choice",
+            help="Choose how mismatched raster extents are aligned onto a single shared grid."
+        )
+        resampling_choice = st.selectbox(
+            "Resampling method",
+            options=["bilinear", "nearest", "cubic", "average"],
+            index=0,
+            key="resampling_choice",
+            help="Use 'bilinear' for continuous data (DEM, climate) and 'nearest' for categorical layers."
+        )
+        enforce_square_px = st.checkbox(
+            "Enforce square pixels (maxent.jar safe)",
+            value=True,
+            key="enforce_square_px",
+            help="Ensures equal X and Y pixel sizes required by ESRI ASCII grids and official maxent.jar."
+        )
+        max_raster_dim = st.slider(
+            "Max raster grid dimension (px)",
+            min_value=200,
+            max_value=3000,
+            value=1000,
+            step=100,
+            key="max_raster_dim",
+            help="Caps raster width/height proportionally to prevent out-of-memory errors on very large GeoTIFFs."
+        )
+
+    # Resolve target_crs argument
+    if "WGS84" in target_crs_choice:
+        resolved_target_crs = "EPSG:4326"
+    elif "Auto-detect UTM" in target_crs_choice:
+        resolved_target_crs = "utm_auto"
+    elif "Custom EPSG" in target_crs_choice and custom_epsg_val:
+        resolved_target_crs = f"EPSG:{int(custom_epsg_val)}"
+    else:
+        resolved_target_crs = "reference"
+    resolved_align_mode = align_mode_choice.split(" — ")[0].strip()
+
     # Variables to populate
     presence_df = None
     background_df = None
     raster_dict = None
     extent = None
+    extent_wgs84 = None
     features = None
     transform = None
     nodata_mask = None
+    raster_crs = "EPSG:4326"
+    raster_crs_label = "WGS 84 (EPSG:4326)"
+    raster_is_projected = False
+    raster_utm_info = None
+    alignment_report = []
+    alignment_summary = {}
+    coord_info = {}
 
     # =========================================================================
     # DATA SOURCE 1: PRE-LOADED BIOCLIMATIC DEMO
@@ -496,27 +723,51 @@ def main():
         st.info("💡 **Pre-loaded Bioclimatic Demo Dataset Active**: Using Mountain Forest Specialist occurrences with 4 aligned environmental GeoTIFF rasters (Elevation DEM, Distance to Water, Slope Contour, Canopy Cover).")
 
         sample_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data")
-        tif_files = [os.path.join(sample_dir, f) for f in os.listdir(sample_dir) if f.endswith(".tif")]
+        tif_files = sorted([os.path.join(sample_dir, f) for f in os.listdir(sample_dir) if f.endswith(".tif")])
 
         try:
-            with st.spinner("Loading pre-aligned bioclimatic raster layers..."):
-                r_info = load_raster_layers(tif_files)
+            with st.spinner("Loading and aligning bioclimatic raster layers..."):
+                r_info = load_raster_layers(
+                    tif_files,
+                    max_dimension=max_raster_dim,
+                    target_crs=resolved_target_crs,
+                    alignment_mode=resolved_align_mode,
+                    resampling_method=resampling_choice,
+                    enforce_square_pixels=enforce_square_px,
+                )
                 raster_dict = r_info['raster_dict']
                 extent = r_info['extent']
+                extent_wgs84 = r_info['extent_wgs84']
                 features = r_info['feature_names']
                 transform = r_info['transform']
                 nodata_mask = r_info['nodata_mask']
                 ref_shape = r_info['shape']
+                raster_crs = r_info['crs']
+                raster_crs_label = r_info['crs_label']
+                raster_is_projected = r_info['is_projected']
+                raster_utm_info = r_info['utm_info']
+                alignment_report = r_info['alignment_report']
+                alignment_summary = r_info['alignment_summary']
 
             pres_csv = os.path.join(sample_dir, "sample_species_occurrences_latlon.csv")
             raw_presence = pd.read_csv(pres_csv)
+            raw_presence, coord_info = normalize_occurrence_coordinates(
+                raw_presence,
+                coord_mode="wgs84",
+                lat_or_northing_col='latitude',
+                lon_or_easting_col='longitude',
+                target_utm_zone=raster_utm_info['zone'] if raster_utm_info else None,
+                target_utm_hemisphere=raster_utm_info['hemisphere'] if raster_utm_info else None,
+            )
             presence_df, omitted = extract_values_at_points(
                 raster_dict=raster_dict,
                 transform=transform,
                 points_df=raw_presence,
                 lat_col='latitude',
                 lon_col='longitude',
-                nodata_mask=nodata_mask
+                nodata_mask=nodata_mask,
+                points_crs='EPSG:4326',
+                raster_crs=raster_crs,
             )
 
             background_df = sample_background_from_rasters(
@@ -524,7 +775,8 @@ def main():
                 transform=transform,
                 nodata_mask=nodata_mask,
                 n_samples=min(n_bg_samples, 5000),
-                random_state=42
+                random_state=42,
+                raster_crs=raster_crs,
             )
 
         except Exception as e:
@@ -541,62 +793,250 @@ def main():
             "Upload Environmental Rasters (.tif, .asc, .bil)",
             type=['tif', 'tiff', 'asc', 'bil'],
             accept_multiple_files=True,
-            help="Upload GIS rasters representing environmental predictors (Elevation DEM, climate, land cover, etc.)."
+            help="Upload GIS rasters representing environmental predictors (Elevation DEM, climate, land cover, etc.). Mixed CRSes (WGS84 / UTM) and resolutions are auto-aligned!"
         )
+
+        ref_layer_idx = 0
+        raster_headers = []
+        if raster_files:
+            raster_headers = inspect_raster_headers(raster_files)
+            if len(raster_files) > 1:
+                ref_options = [
+                    f"{i+1}. {getattr(f, 'name', f'layer_{i+1}')}"
+                    for i, f in enumerate(raster_files)
+                ]
+                sel_ref_name = st.sidebar.selectbox(
+                    "Reference alignment layer",
+                    options=ref_options,
+                    index=0,
+                    key="ref_layer_sel",
+                    help="Used for base resolution and reference CRS/extent."
+                )
+                ref_layer_idx = ref_options.index(sel_ref_name)
 
         st.sidebar.subheader("📍 Upload Occurrences")
         pres_file = st.sidebar.file_uploader(
             "Upload Species Occurrences (CSV)",
             type=['csv'],
-            help="CSV containing species GPS occurrence locations (latitude & longitude)."
+            help="CSV with WGS84 (latitude/longitude), UTM (easting/northing with optional utm_zone column), or combined UTM strings (e.g., '43Q 512340 2456780')."
         )
 
         if not raster_files or pres_file is None:
             st.info("👈 **Please upload your Environmental Rasters and Occurrence CSV in the sidebar to begin.**")
             st.markdown("""
             ### 📌 How MaxEnt Studio Pro Works:
-            1. **Upload Rasters**: Upload any GIS raster format (GeoTIFF, ASCII, BIL). The app automatically aligns, resamples, and verifies matching spatial extents!
-            2. **Upload Occurrences**: Upload a CSV with latitude and longitude coordinates. Column names are auto-detected.
-            3. **Automatic Extraction**: Environmental predictor values are automatically sampled at each GPS occurrence site.
+            1. **Upload Rasters**: Upload any GIS raster format (GeoTIFF, ASCII, BIL) in WGS84 or any UTM zone. The app automatically reprojects, snaps, resamples, enforces square pixels, and verifies overlap!
+            2. **Upload Occurrences**: Upload a CSV with **WGS84 Lat/Lon**, **UTM Easting/Northing** (single- or multi-zone), or **combined UTM strings** (e.g. `43Q 512340 2456780`). Coordinate format and UTM zone are auto-detected!
+            3. **Automatic Extraction**: Coordinates are auto-projected to match the aligned raster stack and predictor values are sampled at each occurrence site.
             4. **Dual Engine Execution**: Run the official AMNH MaxEnt Java binary (`maxent.jar`) or native Python engine with 1 click!
             """)
             st.stop()
 
         try:
-            with st.spinner("Aligning and validating environmental raster layers..."):
-                r_info = load_raster_layers(raster_files)
+            with st.spinner("Auto-aligning and validating environmental raster layers..."):
+                r_info = load_raster_layers(
+                    raster_files,
+                    max_dimension=max_raster_dim,
+                    target_crs=resolved_target_crs,
+                    alignment_mode=resolved_align_mode,
+                    resampling_method=resampling_choice,
+                    reference_index=ref_layer_idx,
+                    enforce_square_pixels=enforce_square_px,
+                )
                 raster_dict = r_info['raster_dict']
                 extent = r_info['extent']
+                extent_wgs84 = r_info['extent_wgs84']
                 features = r_info['feature_names']
                 transform = r_info['transform']
                 nodata_mask = r_info['nodata_mask']
                 ref_shape = r_info['shape']
+                raster_crs = r_info['crs']
+                raster_crs_label = r_info['crs_label']
+                raster_is_projected = r_info['is_projected']
+                raster_utm_info = r_info['utm_info']
+                alignment_report = r_info['alignment_report']
+                alignment_summary = r_info['alignment_summary']
 
-            raw_presence = pd.read_csv(pres_file)
-            det_lat, det_lon = detect_coordinate_columns(list(raw_presence.columns))
+            raw_presence = _read_occurrence_csv(pres_file)
+            schema = detect_coordinate_schema(raw_presence)
             cols = list(raw_presence.columns)
 
-            lat_idx = cols.index(det_lat) if det_lat in cols else 0
-            lon_idx = cols.index(det_lon) if det_lon in cols else 0
-
             st.sidebar.markdown("---")
-            sel_lat = st.sidebar.selectbox("Latitude Column", options=cols, index=lat_idx)
-            sel_lon = st.sidebar.selectbox("Longitude Column", options=cols, index=lon_idx)
+            st.sidebar.subheader("🌐 Occurrence Coordinates")
+            coord_mode_ui = st.sidebar.selectbox(
+                "Coordinate format",
+                options=[
+                    "Auto-Detect (WGS84 / UTM)",
+                    "WGS84 Decimal Degrees (Lat / Lon)",
+                    "UTM Projected (Easting / Northing)",
+                    "Combined UTM String (e.g., 43Q 512340 2456780)",
+                ],
+                index=0,
+                key="upload_coord_mode",
+                help=f"Detected format: {schema['detected_type'].upper()}"
+            )
+            if coord_mode_ui.startswith("Auto"):
+                effective_mode = schema['detected_type'] if schema['detected_type'] != 'unknown' else 'wgs84'
+            elif coord_mode_ui.startswith("WGS84"):
+                effective_mode = 'wgs84'
+            elif coord_mode_ui.startswith("Combined"):
+                effective_mode = 'utm_string'
+            else:
+                effective_mode = 'utm'
 
-            raw_presence['latitude'] = pd.to_numeric(raw_presence[sel_lat], errors='coerce')
-            raw_presence['longitude'] = pd.to_numeric(raw_presence[sel_lon], errors='coerce')
+            sel_lat = None
+            sel_lon = None
+            sel_zone_col = None
+            sel_hemi_col = None
+            sel_utm_str_col = None
+            manual_utm_zone = None
+            manual_utm_hemi = "N"
 
-            presence_df, omitted = extract_values_at_points(
+            if effective_mode == 'utm_string':
+                str_idx = cols.index(schema['utm_str_col']) if schema['utm_str_col'] in cols else 0
+                sel_utm_str_col = st.sidebar.selectbox("UTM string column", options=cols, index=str_idx, key="upload_utm_str_col")
+            elif effective_mode == 'utm':
+                e_def = schema['easting_col'] or schema['x_col'] or schema['lon_col']
+                n_def = schema['northing_col'] or schema['y_col'] or schema['lat_col']
+                e_idx = cols.index(e_def) if e_def in cols else 0
+                n_idx = cols.index(n_def) if n_def in cols else 0
+                sel_lon = st.sidebar.selectbox("Easting (X) column", options=cols, index=e_idx, key="upload_easting_col")
+                sel_lat = st.sidebar.selectbox("Northing (Y) column", options=cols, index=n_idx, key="upload_northing_col")
+
+                opt_cols = ["(Auto / None)"] + cols
+                z_idx = opt_cols.index(schema['zone_col']) if schema['zone_col'] in opt_cols else 0
+                h_idx = opt_cols.index(schema['hemi_col']) if schema['hemi_col'] in opt_cols else 0
+                sel_zone_col = st.sidebar.selectbox("UTM zone column (optional)", options=opt_cols, index=z_idx, key="upload_zone_col")
+                sel_hemi_col = st.sidebar.selectbox("Hemisphere column (optional)", options=opt_cols, index=h_idx, key="upload_hemi_col")
+
+                default_zone = raster_utm_info['zone'] if raster_utm_info else 43
+                default_hemi_idx = 0 if (not raster_utm_info or raster_utm_info['hemisphere'] == 'N') else 1
+                override_zone = st.sidebar.checkbox(
+                    "Override UTM zone manually",
+                    value=(sel_zone_col == "(Auto / None)" and raster_utm_info is None and not any(h.get('utm_info') for h in raster_headers)),
+                    key="upload_override_zone",
+                    help="Leave unchecked to auto-detect UTM zone from CSV column or uploaded raster CRS."
+                )
+                if override_zone:
+                    manual_utm_zone = st.sidebar.number_input("UTM Zone (1–60)", min_value=1, max_value=60, value=int(default_zone), step=1, key="upload_utm_zone")
+                    manual_utm_hemi = st.sidebar.selectbox("Hemisphere", options=["N", "S"], index=default_hemi_idx, key="upload_utm_hemi")
+            else:
+                lat_def = schema['lat_col'] or schema['y_col']
+                lon_def = schema['lon_col'] or schema['x_col']
+                lat_idx = cols.index(lat_def) if lat_def in cols else 0
+                lon_idx = cols.index(lon_def) if lon_def in cols else 0
+                sel_lat = st.sidebar.selectbox("Latitude column", options=cols, index=lat_idx, key="upload_lat_col")
+                sel_lon = st.sidebar.selectbox("Longitude column", options=cols, index=lon_idx, key="upload_lon_col")
+
+            raster_crs_cands = [h['crs'] for h in raster_headers if h.get('crs') is not None]
+            raster_bounds_cands = [h['bounds'] for h in raster_headers if h.get('crs') is not None]
+            # Include the aligned raster CRS/bounds so reprojected stacks (e.g. WGS84 -> EPSG:32644) also match UTM CSVs
+            if raster_crs is not None and extent is not None and len(extent) == 4:
+                raster_crs_cands.insert(0, raster_crs)
+                raster_bounds_cands.insert(0, (float(extent[0]), float(extent[2]), float(extent[1]), float(extent[3])))
+
+            raw_presence_orig = raw_presence.copy()
+            raw_presence, coord_info = normalize_occurrence_coordinates(
+                raw_presence_orig,
+                coord_mode=effective_mode,
+                lat_or_northing_col=sel_lat,
+                lon_or_easting_col=sel_lon,
+                utm_zone=manual_utm_zone,
+                utm_hemisphere=manual_utm_hemi,
+                zone_col=None if sel_zone_col in (None, "(Auto / None)") else sel_zone_col,
+                hemi_col=None if sel_hemi_col in (None, "(Auto / None)") else sel_hemi_col,
+                utm_str_col=sel_utm_str_col,
+                raster_crs_candidates=raster_crs_cands,
+                raster_bounds_candidates=raster_bounds_cands,
+                target_utm_zone=raster_utm_info['zone'] if raster_utm_info else None,
+                target_utm_hemisphere=raster_utm_info['hemisphere'] if raster_utm_info else None,
+            )
+
+            presence_df, omitted, extract_diag = extract_values_at_points(
                 raster_dict=raster_dict,
                 transform=transform,
                 points_df=raw_presence,
                 lat_col='latitude',
                 lon_col='longitude',
-                nodata_mask=nodata_mask
+                nodata_mask=nodata_mask,
+                points_crs='EPSG:4326',
+                raster_crs=raster_crs,
+                return_diagnostics=True,
             )
 
+            # Auto-recover common mismatches (swapped Lat/Lon or E/N, WGS84<->UTM, adjacent UTM zone)
+            # strictly when 0 points fall inside the aligned raster bounding box.
+            auto_recovery_note = None
+            if len(presence_df) == 0 and extract_diag.get('in_bounds_count', 0) == 0 and effective_mode in ('wgs84', 'utm'):
+                has_explicit_zone = (manual_utm_zone is not None) or (sel_zone_col not in (None, "(Auto / None)"))
+                fix = suggest_coordinate_fixes(
+                    raw_presence_orig,
+                    effective_mode=effective_mode,
+                    lat_or_northing_col=sel_lat,
+                    lon_or_easting_col=sel_lon,
+                    raster_crs=raster_crs,
+                    extent=extent,
+                    extent_wgs84=extent_wgs84,
+                    allow_zone_search=(not has_explicit_zone),
+                )
+                if fix is not None:
+                    rec_raw, rec_info = normalize_occurrence_coordinates(
+                        raw_presence_orig,
+                        coord_mode=fix['coord_mode'],
+                        lat_or_northing_col=fix['lat_or_northing_col'],
+                        lon_or_easting_col=fix['lon_or_easting_col'],
+                        utm_zone=fix['utm_zone'],
+                        utm_hemisphere=fix['utm_hemisphere'],
+                        zone_col=None if fix['coord_mode'] != 'utm' or fix['utm_zone'] is not None else (None if sel_zone_col in (None, "(Auto / None)") else sel_zone_col),
+                        hemi_col=None if fix['coord_mode'] != 'utm' or fix['utm_zone'] is not None else (None if sel_hemi_col in (None, "(Auto / None)") else sel_hemi_col),
+                        raster_crs_candidates=raster_crs_cands,
+                        raster_bounds_candidates=raster_bounds_cands,
+                        target_utm_zone=raster_utm_info['zone'] if raster_utm_info else None,
+                        target_utm_hemisphere=raster_utm_info['hemisphere'] if raster_utm_info else None,
+                    )
+                    rec_pres, rec_omitted, rec_diag = extract_values_at_points(
+                        raster_dict=raster_dict,
+                        transform=transform,
+                        points_df=rec_raw,
+                        lat_col='latitude',
+                        lon_col='longitude',
+                        nodata_mask=nodata_mask,
+                        points_crs='EPSG:4326',
+                        raster_crs=raster_crs,
+                        return_diagnostics=True,
+                    )
+                    if len(rec_pres) > 0:
+                        raw_presence, coord_info = rec_raw, rec_info
+                        presence_df, omitted, extract_diag = rec_pres, rec_omitted, rec_diag
+                        effective_mode = fix['coord_mode']
+                        sel_lat = fix['lat_or_northing_col']
+                        sel_lon = fix['lon_or_easting_col']
+                        auto_recovery_note = fix['reason']
+
+            if coord_info.get('utm_label'):
+                z_src = coord_info.get('zone_source', 'auto')
+                if 'adjacent' in str(z_src).lower():
+                    st.sidebar.warning(f"🧭 {coord_info['utm_label']} ({z_src})")
+                else:
+                    st.sidebar.success(f"🧭 {coord_info['utm_label']} ({z_src})")
+
+            if auto_recovery_note:
+                st.warning(
+                    f"{auto_recovery_note} Please verify the column mapping and coordinate format in the sidebar.",
+                    title="Coordinate mismatch auto-corrected",
+                )
+
             if len(presence_df) == 0:
-                st.error("❌ No presence points fell within the spatial bounding box of the rasters. Please verify coordinate systems (WGS84 EPSG:4326 expected).")
+                diag_msg = _build_no_points_diagnostic(
+                    diag=extract_diag,
+                    raster_crs_label=raster_crs_label,
+                    effective_mode=effective_mode,
+                    sel_lat=sel_lat,
+                    sel_lon=sel_lon,
+                    coord_info=coord_info,
+                    raster_is_projected=raster_is_projected,
+                )
+                st.error(diag_msg, title="No presence points extracted from aligned rasters")
                 st.stop()
 
             if omitted > 0:
@@ -607,7 +1047,8 @@ def main():
                 transform=transform,
                 nodata_mask=nodata_mask,
                 n_samples=min(n_bg_samples, 5000),
-                random_state=42
+                random_state=42,
+                raster_crs=raster_crs,
             )
 
         except Exception as e:
@@ -622,32 +1063,116 @@ def main():
         bg_file = st.sidebar.file_uploader("Upload Background CSV (Optional)", type=['csv'])
 
         if pres_file is None:
-            st.info("👈 Upload a CSV file containing coordinates and environmental predictor columns.")
+            st.info("👈 Upload a CSV file containing WGS84 or UTM coordinates and environmental predictor columns.")
             st.stop()
 
-        raw_presence = pd.read_csv(pres_file)
-        background_df = pd.read_csv(bg_file) if bg_file is not None else None
+        raw_presence = _read_occurrence_csv(pres_file)
+        background_df = _read_occurrence_csv(bg_file) if bg_file is not None else None
 
-        det_lat, det_lon = detect_coordinate_columns(list(raw_presence.columns))
+        schema = detect_coordinate_schema(raw_presence)
         all_cols = list(raw_presence.columns)
 
-        lat_options = ["(None)"] + all_cols
-        lon_options = ["(None)"] + all_cols
-
-        lat_idx = lat_options.index(det_lat) if det_lat in lat_options else 0
-        lon_idx = lon_options.index(det_lon) if det_lon in lon_options else 0
-
         st.sidebar.markdown("---")
-        sel_lat = st.sidebar.selectbox("Latitude Column", options=lat_options, index=lat_idx)
-        sel_lon = st.sidebar.selectbox("Longitude Column", options=lon_options, index=lon_idx)
+        st.sidebar.subheader("🌐 Coordinate Format")
+        coord_mode_csv = st.sidebar.selectbox(
+            "Coordinate format",
+            options=[
+                "Auto-Detect (WGS84 / UTM)",
+                "WGS84 Decimal Degrees (Lat / Lon)",
+                "UTM Projected (Easting / Northing)",
+                "Combined UTM String (e.g., 43Q 512340 2456780)",
+                "No Coordinates (SWD Only)",
+            ],
+            index=0,
+            key="csv_coord_mode",
+            help=f"Detected format: {schema['detected_type'].upper()}"
+        )
+
+        if coord_mode_csv.startswith("No Coord"):
+            effective_csv_mode = "none"
+        elif coord_mode_csv.startswith("Auto"):
+            effective_csv_mode = schema['detected_type'] if schema['detected_type'] != 'unknown' else 'wgs84'
+        elif coord_mode_csv.startswith("WGS84"):
+            effective_csv_mode = 'wgs84'
+        elif coord_mode_csv.startswith("Combined"):
+            effective_csv_mode = 'utm_string'
+        else:
+            effective_csv_mode = 'utm'
 
         has_coords = False
-        if sel_lat != "(None)" and sel_lon != "(None)":
-            raw_presence['latitude'] = pd.to_numeric(raw_presence[sel_lat], errors='coerce')
-            raw_presence['longitude'] = pd.to_numeric(raw_presence[sel_lon], errors='coerce')
-            has_coords = True
+        coord_cols_used = set()
+        sel_lat = "(None)"
+        sel_lon = "(None)"
 
-        exclude = {'latitude', 'longitude', 'species', 'id', sel_lat.lower(), sel_lon.lower()}
+        if effective_csv_mode == 'utm_string':
+            str_idx = all_cols.index(schema['utm_str_col']) if schema['utm_str_col'] in all_cols else 0
+            sel_utm_str_col = st.sidebar.selectbox("UTM string column", options=all_cols, index=str_idx, key="csv_utm_str_col")
+            coord_cols_used.add(sel_utm_str_col.lower())
+            raw_presence, coord_info = normalize_occurrence_coordinates(
+                raw_presence, coord_mode='utm_string', utm_str_col=sel_utm_str_col
+            )
+            has_coords = coord_info['n_valid'] >= 3
+        elif effective_csv_mode == 'utm':
+            e_def = schema['easting_col'] or schema['x_col'] or schema['lon_col']
+            n_def = schema['northing_col'] or schema['y_col'] or schema['lat_col']
+            e_idx = all_cols.index(e_def) if e_def in all_cols else 0
+            n_idx = all_cols.index(n_def) if n_def in all_cols else 0
+            sel_lon = st.sidebar.selectbox("Easting (X) column", options=all_cols, index=e_idx, key="csv_easting_col")
+            sel_lat = st.sidebar.selectbox("Northing (Y) column", options=all_cols, index=n_idx, key="csv_northing_col")
+            coord_cols_used.update({sel_lon.lower(), sel_lat.lower()})
+
+            opt_cols = ["(Auto / None)"] + all_cols
+            z_idx = opt_cols.index(schema['zone_col']) if schema['zone_col'] in opt_cols else 0
+            h_idx = opt_cols.index(schema['hemi_col']) if schema['hemi_col'] in opt_cols else 0
+            sel_zone_col = st.sidebar.selectbox("UTM zone column (optional)", options=opt_cols, index=z_idx, key="csv_zone_col")
+            sel_hemi_col = st.sidebar.selectbox("Hemisphere column (optional)", options=opt_cols, index=h_idx, key="csv_hemi_col")
+            if sel_zone_col != "(Auto / None)":
+                coord_cols_used.add(sel_zone_col.lower())
+            if sel_hemi_col != "(Auto / None)":
+                coord_cols_used.add(sel_hemi_col.lower())
+
+            override_z = st.sidebar.checkbox(
+                "Override UTM zone manually",
+                value=(sel_zone_col == "(Auto / None)"),
+                key="csv_override_zone",
+            )
+            man_z = None
+            man_h = "N"
+            if override_z:
+                man_z = st.sidebar.number_input("UTM Zone (1–60)", min_value=1, max_value=60, value=43, step=1, key="csv_utm_zone")
+                man_h = st.sidebar.selectbox("Hemisphere", options=["N", "S"], index=0, key="csv_utm_hemi")
+
+            raw_presence, coord_info = normalize_occurrence_coordinates(
+                raw_presence,
+                coord_mode='utm',
+                lat_or_northing_col=sel_lat,
+                lon_or_easting_col=sel_lon,
+                utm_zone=man_z,
+                utm_hemisphere=man_h,
+                zone_col=None if sel_zone_col == "(Auto / None)" else sel_zone_col,
+                hemi_col=None if sel_hemi_col == "(Auto / None)" else sel_hemi_col,
+            )
+            has_coords = coord_info['n_valid'] >= 3
+        elif effective_csv_mode == 'wgs84':
+            lat_options = ["(None)"] + all_cols
+            lon_options = ["(None)"] + all_cols
+            lat_def = schema['lat_col'] or schema['y_col']
+            lon_def = schema['lon_col'] or schema['x_col']
+            lat_idx = lat_options.index(lat_def) if lat_def in lat_options else 0
+            lon_idx = lon_options.index(lon_def) if lon_def in lon_options else 0
+            sel_lat = st.sidebar.selectbox("Latitude column", options=lat_options, index=lat_idx, key="csv_lat_col")
+            sel_lon = st.sidebar.selectbox("Longitude column", options=lon_options, index=lon_idx, key="csv_lon_col")
+            if sel_lat != "(None)" and sel_lon != "(None)":
+                coord_cols_used.update({sel_lat.lower(), sel_lon.lower()})
+                raw_presence, coord_info = normalize_occurrence_coordinates(
+                    raw_presence, coord_mode='wgs84', lat_or_northing_col=sel_lat, lon_or_easting_col=sel_lon
+                )
+                has_coords = coord_info['n_valid'] >= 3
+
+        if coord_info.get('utm_label'):
+            st.sidebar.success(f"🧭 {coord_info['utm_label']} ({coord_info.get('zone_source', 'auto')})")
+
+        exclude = {'latitude', 'longitude', 'easting', 'northing', 'utm_zone', 'utm_epsg', 'species', 'id', 'grid_x', 'grid_y'} | coord_cols_used
         avail_preds = [c for c in raw_presence.columns if c.lower() not in exclude and pd.api.types.is_numeric_dtype(raw_presence[c])]
 
         features = st.sidebar.multiselect("Select Predictor Columns", options=avail_preds, default=avail_preds)
@@ -658,15 +1183,24 @@ def main():
         presence_df = raw_presence
 
         if has_coords:
+            grid_target_crs = None if resolved_target_crs == "reference" else resolved_target_crs
             with st.spinner("Interpolating environmental spatial layers across study bounding box..."):
-                raster_dict, extent = create_spatial_grid_from_points(
+                raster_dict, extent, grid_meta = create_spatial_grid_from_points(
                     df=presence_df,
                     features=features,
                     lat_col='latitude',
                     lon_col='longitude',
                     grid_res=80,
-                    buffer_ratio=0.08
+                    buffer_ratio=0.08,
+                    target_crs=grid_target_crs,
+                    return_meta=True,
                 )
+                raster_crs = grid_meta['crs']
+                raster_crs_label = grid_meta['crs_label']
+                raster_is_projected = grid_meta['is_projected']
+                raster_utm_info = grid_meta['utm_info']
+                extent_wgs84 = grid_meta['extent_wgs84']
+                transform = grid_meta['transform']
 
     # =========================================================================
     # DATA SOURCE 4: SIMULATED BIOCLIMATIC LANDSCAPE
@@ -678,13 +1212,39 @@ def main():
         raster_dict = sim_data['raster_dict']
         features = sim_data['feature_names']
         extent = sim_data['extent']
+        extent_wgs84 = list(extent)
+        presence_df, coord_info = normalize_occurrence_coordinates(presence_df, coord_mode='wgs84')
+
+    # Ensure WGS84 display extent is always populated
+    if extent is not None and extent_wgs84 is None:
+        extent_wgs84 = transform_extent_to_wgs84(extent, raster_crs)
 
     # --- TOP DATA SUMMARY BANNER ---
-    col_s1, col_s2, col_s3, col_s4 = st.columns(4)
+    col_s1, col_s2, col_s3, col_s4, col_s5 = st.columns(5)
     col_s1.metric("📍 Presence Records", len(presence_df) if presence_df is not None else 0)
     col_s2.metric("🌿 Predictor Variables", len(features) if features else 0)
     col_s3.metric("📐 Grid Shape", f"{raster_dict[features[0]].shape[0]} × {raster_dict[features[0]].shape[1]}" if raster_dict else "Point SWD")
-    col_s4.metric("⚙️ Selected Engine", "Java maxent.jar" if "Official" in selected_engine else ("Comparison" if "Comparative" in selected_engine else "Python Engine"))
+    col_s4.metric("🧭 Active CRS", (f"UTM {raster_utm_info['zone']}{raster_utm_info['hemisphere']}" if raster_utm_info else ("WGS84 (4326)" if not raster_is_projected else "Projected")))
+    col_s5.metric("⚙️ Selected Engine", "Java maxent.jar" if "Official" in selected_engine else ("Comparison" if "Comparative" in selected_engine else "Python Engine"))
+
+    # Compact CRS & Alignment Status Strip
+    status_parts = [f"**Modeling CRS:** `{raster_crs_label}`"]
+    if coord_info.get('utm_label'):
+        zone_note = f"`{coord_info['utm_label']}`"
+        if coord_info.get('multi_zone'):
+            zone_note += f" *(multi-zone: {', '.join(coord_info.get('unique_zones', [])[:4])})*"
+        status_parts.append(f"**Auto-Detected UTM:** {zone_note} ({coord_info.get('zone_source', '')})")
+    if alignment_summary:
+        status_parts.append(
+            f"**Auto-Align:** `{alignment_summary['mode']}` | `{alignment_summary['resampling']}` | "
+            f"reprojected `{alignment_summary['layers_reprojected']}` | resampled `{alignment_summary['layers_resampled']}` | "
+            f"square px: `{'Yes' if alignment_summary['square_pixels'] else 'No'}`"
+        )
+    st.caption("  •  ".join(status_parts))
+
+    if alignment_report:
+        with st.expander("🧩 Raster Auto-Alignment & CRS Diagnostic Report", expanded=False):
+            safe_render_df(pd.DataFrame(alignment_report))
 
     st.markdown("---")
 
@@ -705,16 +1265,16 @@ def main():
         def log_stream(msg):
             console_logs.append(msg)
 
-        # Resolve target species name cleanly (handles blank manual entry)
+        # Resolve target site / species name cleanly (handles blank manual entry)
         active_species_name = species_label.strip() if species_label and species_label.strip() else ""
         if not active_species_name and presence_df is not None:
-            for cand_col in ['species', 'taxon', 'scientificname', 'scientific_name', 'sp']:
+            for cand_col in ['species', 'taxon', 'scientificname', 'scientific_name', 'sp', 'site', 'sitename', 'site_name']:
                 matched_col = next((c for c in presence_df.columns if c.lower().replace('_', '') == cand_col), None)
                 if matched_col and not presence_df[matched_col].dropna().empty:
                     active_species_name = str(presence_df[matched_col].dropna().iloc[0]).strip()
                     break
         if not active_species_name:
-            active_species_name = "Target_Species"
+            active_species_name = "Target_Site_Species"
 
         # -------------------------------------------------------------
         # RUN 1: OFFICIAL MAXENT JAVA ENGINE
@@ -725,13 +1285,31 @@ def main():
                 st.stop()
 
             with st.spinner("Running Official MaxEnt (AMNH v3.4.4 Java Engine)..."):
+                # Match samples.csv coordinate columns to the active modeling raster CRS
+                if raster_is_projected and 'easting' in presence_df.columns and 'northing' in presence_df.columns:
+                    # If target UTM zone differs from per-row easting/northing, ensure projected coords match raster_crs
+                    from maxent.geo_utils import transform_points_between_crs
+                    j_pres_df = presence_df.copy()
+                    tx, ty = transform_points_between_crs(
+                        j_pres_df['longitude'].to_numpy(),
+                        j_pres_df['latitude'].to_numpy(),
+                        'EPSG:4326',
+                        raster_crs,
+                    )
+                    j_pres_df['_proj_x'] = tx
+                    j_pres_df['_proj_y'] = ty
+                    j_lon_col, j_lat_col = '_proj_x', '_proj_y'
+                else:
+                    j_pres_df = presence_df
+                    j_lon_col, j_lat_col = 'longitude', 'latitude'
+
                 runner = MaxEntJarRunner(jar_path=jar_path, memory_mb=java_mem_mb)
                 java_res = runner.run(
                     raster_dict=raster_dict,
                     extent=extent,
-                    presence_df=presence_df,
-                    lat_col='latitude',
-                    lon_col='longitude',
+                    presence_df=j_pres_df,
+                    lat_col=j_lat_col,
+                    lon_col=j_lon_col,
                     species_name=active_species_name,
                     output_format=output_format,
                     reg_mult=reg_mult,
@@ -740,7 +1318,8 @@ def main():
                     response_curves=gen_curves,
                     random_seed=random_seed,
                     background_points=n_bg_samples,
-                    log_callback=log_stream
+                    log_callback=log_stream,
+                    crs=raster_crs,
                 )
                 results_data['java'] = java_res
 
@@ -791,19 +1370,30 @@ def main():
                     except Exception:
                         pass
 
+                py_m = py_model.training_metrics_
+                py_thresholds = {
+                    "Maximum training sensitivity plus specificity": float(py_m.get('threshold_max_tss', py_m.get('threshold', 0.5))),
+                    "Equal training sensitivity and specificity": float(py_m.get('threshold_equal_sens_spec', 0.5)),
+                    "10 percentile training presence": float(py_m.get('threshold_p10', 0.5)),
+                    "Minimum training presence": float(py_m.get('threshold_min_presence', 0.5)),
+                }
+
                 results_data['python'] = {
                     "engine": "Native Python MaxEnt Engine",
                     "model": py_model,
                     "suitability_grid": suit_grid,
                     "extent": extent,
-                    "metrics": py_model.training_metrics_,
+                    "extent_wgs84": extent_wgs84,
+                    "crs": raster_crs,
+                    "metrics": py_m,
+                    "thresholds": py_thresholds,
                     "variable_importance": imp_df,
                     "sample_predictions": p_copy,
                     "roc_data": {
                         "fpr": fpr,
                         "tpr": tpr,
                         "thresholds": thresholds,
-                        "auc": py_model.training_metrics_.get('auc', 0.5)
+                        "auc": py_m.get('auc', 0.5)
                     },
                     "response_curve_data": py_resp_data,
                     "elapsed_seconds": elapsed_py,
@@ -812,6 +1402,11 @@ def main():
 
         results_data['active_engine'] = "java" if "Official" in selected_engine else ("python" if "Native" in selected_engine else "comparison")
         results_data['console_logs'] = console_logs
+        results_data['crs'] = raster_crs
+        results_data['crs_label'] = raster_crs_label
+        results_data['extent_wgs84'] = extent_wgs84
+        results_data['utm_info'] = raster_utm_info
+        results_data['coord_info'] = coord_info
         st.session_state['last_results'] = results_data
 
     # Retrieve current active results
@@ -914,6 +1509,10 @@ def main():
 
     suitability_grid = curr_res['suitability_grid']
     grid_extent = curr_res['extent']
+    active_crs = curr_res.get('crs', res_bundle.get('crs', raster_crs))
+    active_crs_label = res_bundle.get('crs_label', raster_crs_label)
+    active_extent_wgs84 = curr_res.get('extent_wgs84', res_bundle.get('extent_wgs84', extent_wgs84))
+    active_cmap = st.session_state.get("suit_cmap_name", "viridis")
     metrics = curr_res['metrics']
     var_importance = curr_res['variable_importance']
     sample_preds = curr_res['sample_predictions']
@@ -928,18 +1527,29 @@ def main():
             extent=grid_extent,
             presence_coords=presence_df,
             threshold=metrics.get('threshold', 0.5),
-            title=f"Suitability Raster ({output_format.upper()})"
+            title=f"Predicted Geographic Habitat Suitability ({output_format.upper()}) — {active_crs_label}",
+            crs=active_crs,
+            colormap=active_cmap,
+            output_format=output_format,
         )
         buf = io.BytesIO()
-        fig_map.savefig(buf, format='png', dpi=300, bbox_inches='tight')
+        fig_map.savefig(buf, format='png', dpi=300, bbox_inches='tight', facecolor='#ffffff')
         png_bytes = buf.getvalue()
 
     # Prepare centralized reporting bundle for PDF & MS Word exports
-    clean_sp_name = species_label.strip() if (species_label and species_label.strip()) else "Target_Species"
+    clean_sp_name = species_label.strip() if (species_label and species_label.strip()) else "Target_Site_Species"
     clean_sp_filename = clean_sp_name.replace(" ", "_").lower()
 
     report_data = {
         'species_name': clean_sp_name,
+        'author_meta': author_meta,
+        'data_source': data_source,
+        'preset': preset,
+        'hinge_knots': 5,
+        'random_seed': random_seed,
+        'run_jackknife': run_jackknife,
+        'gen_curves': gen_curves,
+        'java_mem_mb': java_mem_mb,
         'active_engine': res_bundle.get('active_engine', 'java'),
         'view_mode': view_mode,
         'is_comparison': is_comparison,
@@ -949,6 +1559,10 @@ def main():
         'curr_res': curr_res,
         'metrics': metrics,
         'extent': grid_extent,
+        'extent_wgs84': active_extent_wgs84,
+        'crs': active_crs,
+        'crs_label': active_crs_label,
+        'colormap': active_cmap,
         'presence_df': presence_df,
         'background_df': background_df,
         'raster_dict': raster_dict,
@@ -1110,7 +1724,10 @@ def main():
                 fig_comp = plot_spatial_comparison(
                     grid_java=comparison_info['grid_java'],
                     grid_py=comparison_info['grid_python'],
-                    extent=grid_extent
+                    extent=grid_extent,
+                    crs=active_crs,
+                    colormap=active_cmap,
+                    output_format=output_format,
                 )
                 st.pyplot(fig_comp)
                 plt.close(fig_comp)
@@ -1151,7 +1768,13 @@ def main():
         # Map controls
         c_ctrl1, c_ctrl2, c_ctrl3, c_ctrl4, c_ctrl5 = st.columns([1.1, 1.1, 1.1, 1.1, 1.2])
         with c_ctrl1:
-            cmap_name = st.selectbox("Suitability Color Palette", ["viridis", "turbo", "plasma", "magma", "YlOrRd", "Spectral_r", "RdYlGn_r"], index=0)
+            cmap_name = st.selectbox(
+                "Suitability Color Palette",
+                ["viridis", "turbo", "RdYlGn", "RdYlGn_r", "plasma", "magma", "YlOrRd", "Spectral_r", "inferno", "terrain"],
+                index=0,
+                key="suit_cmap_name",
+                help="Applied faithfully across the interactive web map, legend colorbar, 2D suitability maps, PDF/Word reports, and Scopus manuscript."
+            )
         with c_ctrl2:
             map_opacity = st.slider("Heatmap Layer Opacity", min_value=0.1, max_value=1.0, value=0.65, step=0.05)
         with c_ctrl3:
@@ -1198,7 +1821,9 @@ def main():
                     grid_title="Official MaxEnt (Java)",
                     bg_point_color=bg_pt_color,
                     show_bg_points=show_bg_pts,
-                    api_key=active_esri_token
+                    api_key=active_esri_token,
+                    crs=active_crs,
+                    output_format=output_format,
                 )
                 safe_render_folium(map_j, height=540)
             with col_m2:
@@ -1213,7 +1838,9 @@ def main():
                     grid_title="Native Python Engine",
                     bg_point_color=bg_pt_color,
                     show_bg_points=show_bg_pts,
-                    api_key=active_esri_token
+                    api_key=active_esri_token,
+                    crs=active_crs,
+                    output_format=output_format,
                 )
                 safe_render_folium(map_p, height=540)
         else:
@@ -1233,7 +1860,9 @@ def main():
                         diff_name="Spatial Discrepancy (|Java - Python|)",
                         bg_point_color=bg_pt_color,
                         show_bg_points=show_bg_pts,
-                        api_key=active_esri_token
+                        api_key=active_esri_token,
+                        crs=active_crs,
+                        output_format=output_format,
                     )
                 else:
                     folium_map = create_interactive_map(
@@ -1245,7 +1874,9 @@ def main():
                         opacity=map_opacity,
                         bg_point_color=bg_pt_color,
                         show_bg_points=show_bg_pts,
-                        api_key=active_esri_token
+                        api_key=active_esri_token,
+                        crs=active_crs,
+                        output_format=output_format,
                     )
 
             st.markdown("**Interactive GIS Web Map (Keyless OpenStreetMap & USGS Basemaps &bull; Multi-Layer Viewer)**")
@@ -1616,13 +2247,13 @@ def main():
 
         with e_col1:
             try:
-                gtiff_bytes = export_geotiff(suitability_grid, grid_extent)
+                gtiff_bytes = export_geotiff(suitability_grid, grid_extent, crs=active_crs)
                 st.download_button(
                     "📥 GeoTIFF (.tif)",
                     data=gtiff_bytes,
                     file_name="maxent_suitability_raster.tif",
                     mime="image/tiff",
-                    help="Standard GIS GeoTIFF ready for QGIS, ArcGIS, or GDAL."
+                    help=f"Standard GIS GeoTIFF ({active_crs_label}) ready for QGIS, ArcGIS, or GDAL."
                 )
             except Exception as e:
                 st.caption(f"GeoTIFF: {e}")
@@ -1630,13 +2261,13 @@ def main():
         with e_col2:
             if is_comparison and comparison_info.get('diff_grid') is not None:
                 try:
-                    diff_tif_bytes = export_geotiff(comparison_info['diff_grid'], grid_extent)
+                    diff_tif_bytes = export_geotiff(comparison_info['diff_grid'], grid_extent, crs=active_crs)
                     st.download_button(
                         "📥 Difference GeoTIFF",
                         data=diff_tif_bytes,
                         file_name="spatial_difference_raster.tif",
                         mime="image/tiff",
-                        help="GeoTIFF raster of absolute difference |Java - Python|."
+                        help=f"GeoTIFF raster of absolute difference |Java - Python| ({active_crs_label})."
                     )
                 except Exception as e:
                     st.caption(f"Diff GeoTIFF: {e}")
@@ -1693,19 +2324,22 @@ def main():
                 extra_f = {}
                 if is_comparison:
                     try:
-                        extra_f["python_suitability.tif"] = export_geotiff(res_py['suitability_grid'], grid_extent)
+                        extra_f["python_suitability.tif"] = export_geotiff(res_py['suitability_grid'], grid_extent, crs=active_crs)
                         if comparison_info.get('diff_grid') is not None:
-                            extra_f["spatial_difference.tif"] = export_geotiff(comparison_info['diff_grid'], grid_extent)
+                            extra_f["spatial_difference.tif"] = export_geotiff(comparison_info['diff_grid'], grid_extent, crs=active_crs)
                         extra_f["comparative_predictions.csv"] = comp_table.to_csv(index=False).encode('utf-8')
                     except Exception:
                         pass
 
-                # Include PDF and Word comprehensive reports inside the ZIP bundle
+                # Include PDF, Word, and Scopus A4 manuscript files inside the ZIP bundle
                 try:
                     extra_f["maxent_comprehensive_report.pdf"] = export_comprehensive_report(report_data, doc_type="pdf")
                     extra_f["maxent_comprehensive_report.docx"] = export_comprehensive_report(report_data, doc_type="docx")
                     extra_f["official_maxent_response_curves.pdf"] = export_official_response_curves_report(report_data, doc_type="pdf")
                     extra_f["official_maxent_response_curves.docx"] = export_official_response_curves_report(report_data, doc_type="docx")
+                    extra_f[f"{clean_sp_filename}_scopus_manuscript_A4.pdf"] = export_scopus_publication(report_data, doc_type="pdf")
+                    extra_f[f"{clean_sp_filename}_scopus_manuscript_A4.docx"] = export_scopus_publication(report_data, doc_type="docx")
+                    extra_f["references.bib"] = export_bibtex_string(author_meta, clean_sp_name).encode("utf-8")
                 except Exception:
                     pass
 
@@ -1717,7 +2351,8 @@ def main():
                     html_map_str=html_map_str,
                     png_map_bytes=png_bytes,
                     lambdas_path=lambdas_p,
-                    extra_files=extra_f if extra_f else None
+                    extra_files=extra_f if extra_f else None,
+                    crs=active_crs,
                 )
                 st.download_button(
                     "📦 Full Bundle (.zip)",
@@ -1726,6 +2361,59 @@ def main():
                     mime="application/zip",
                     help="Complete package containing GeoTIFF, ASCII grid, CSVs, map, PDF & Word reports, and metadata."
                 )
+
+        # --- Dedicated Scopus-Ready A4 Publication Compiler (PDF & MS Word A4) ---
+        st.markdown("---")
+        st.subheader("🎓 Scopus-Ready Publication Manuscript (ISO A4 PDF & MS Word)")
+        st.markdown(
+            "Compile a peer-review-ready IMRaD manuscript formatted strictly to **ISO A4 (210 × 297 mm)** with your author metadata, "
+            "all numbered in-text citations & references, model hyperparameters, raster statistics, diagnostic dashboards, "
+            "ROC/omission/jackknife plots, response curves, and occurrence test reports."
+        )
+
+        auth_display = author_meta.get("authors") or "K. S. Chandra"
+        if author_meta.get("co_authors"):
+            auth_display += f", {author_meta['co_authors']}"
+        st.info(
+            f"**Manuscript Author(s):** {auth_display}  |  **Affiliation:** {author_meta.get('affiliation') or 'Default'}  |  "
+            f"**Venue:** {author_meta.get('journal') or 'Ecological Modelling'}  |  "
+            f"**Total References:** {len(format_all_references([x for x in (author_meta.get('custom_references') or '').splitlines() if x.strip()]))}  "
+            f"*(Edit in Sidebar → ✍️ Author & Publication Metadata)*"
+        )
+
+        sc_col1, sc_col2, sc_col3 = st.columns(3)
+        with sc_col1:
+            sc_pdf_bytes = export_scopus_publication(report_data, doc_type="pdf")
+            st.download_button(
+                "🎓 Download Scopus Manuscript (A4 PDF)",
+                data=sc_pdf_bytes,
+                file_name=f"{clean_sp_filename}_scopus_manuscript_A4.pdf",
+                mime="application/pdf",
+                type="primary",
+                help="Download complete Scopus-ready IMRaD manuscript on ISO A4 paper with all charts, images, test reports, parameters, and references",
+                key="btn_scopus_a4_pdf"
+            )
+        with sc_col2:
+            sc_docx_bytes = export_scopus_publication(report_data, doc_type="docx")
+            st.download_button(
+                "📝 Download Scopus Manuscript (A4 Word .docx)",
+                data=sc_docx_bytes,
+                file_name=f"{clean_sp_filename}_scopus_manuscript_A4.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                type="primary",
+                help="Download complete editable Scopus-ready IMRaD manuscript in MS Word ISO A4 (210 x 297 mm) format",
+                key="btn_scopus_a4_docx"
+            )
+        with sc_col3:
+            bib_bytes = export_bibtex_string(author_meta, clean_sp_name).encode("utf-8")
+            st.download_button(
+                "📚 Download Complete BibTeX (.bib)",
+                data=bib_bytes,
+                file_name=f"{clean_sp_filename}_references.bib",
+                mime="application/x-bibtex",
+                help="Download all canonical and manuscript BibTeX entries for LaTeX / Zotero / Mendeley / Scopus",
+                key="btn_scopus_bib"
+            )
 
         # --- Dedicated Publication-Grade Reports Center (PDF & MS Word) ---
         st.markdown("---")
@@ -1872,6 +2560,10 @@ def main():
                 })
             safe_render_df(pd.DataFrame(layer_records))
 
+        if alignment_report:
+            st.markdown("#### 🧩 CRS & Raster Auto-Alignment Summary")
+            safe_render_df(pd.DataFrame(alignment_report))
+
         # --- Export Execution Logs & Details (PDF & MS Word) ---
         st.markdown("---")
         l_exp_c1, l_exp_c2, l_exp_c3 = st.columns([1.8, 1, 1])
@@ -1910,11 +2602,12 @@ def main():
             "or geospatial modeling, please cite the software and the foundational literature:"
         )
 
-        cite_tab1, cite_tab2, cite_tab3, cite_tab4 = st.tabs([
-            "📋 Software Citation",
-            "🧬 Scientific Foundations",
-            "🗺️ Data & Spatial Sources",
-            "💻 Computational Stack & Licenses"
+        cite_tab1, cite_tab2, cite_tab3, cite_tab4, cite_tab5 = st.tabs([
+            "📋 Software & Manuscript Citation",
+            "🧬 Scientific Foundations & Validation",
+            "🗺️ Data, Archaeology & Spatial Sources",
+            "💻 Computational Stack & Licenses",
+            "📚 Complete Numbered Bibliography & BibTeX"
         ])
 
         with cite_tab1:
@@ -1938,55 +2631,70 @@ def main():
 
         with cite_tab2:
             st.markdown("""
-            #### Primary Algorithmic Literature
-            - **Canonical Maximum Entropy SDM:**  
+            #### Primary Algorithmic & Validation Literature
+            - **Canonical Maximum Entropy SDM:**
               Phillips, S. J., Anderson, R. P., & Schapire, R. E. (2006). Maximum entropy modeling of species geographic distributions. *Ecological Modelling*, 190(3-4), 231–259. [doi:10.1016/j.ecolmodel.2005.03.026](https://doi.org/10.1016/j.ecolmodel.2005.03.026)
-            - **Modeling Extensions & Evaluation:**  
+            - **Modeling Extensions & Evaluation:**
               Phillips, S. J., & Dudík, M. (2008). Modeling of species distributions with Maxent: new extensions and a comprehensive evaluation. *Ecography*, 31(2), 161–175. [doi:10.1111/j.0906-7590.2008.5203.x](https://doi.org/10.1111/j.0906-7590.2008.5203.x)
-            - **MaxEnt Open-Source Java Release:**  
+            - **MaxEnt Open-Source Java Release:**
               Phillips, S. J., Anderson, R. P., Dudík, M., Schapire, R. E., & Blair, M. E. (2017). Opening the black box: an open-source release of Maxent. *Ecography*, 40(7), 887–893. [doi:10.1111/ecog.03049](https://doi.org/10.1111/ecog.03049)
-            - **Statistical Foundations for Ecologists:**  
+            - **Statistical Foundations for Ecologists:**
               Elith, J., Phillips, S. J., Hastie, T., Dudík, M., Chee, Y. E., & Yates, C. J. (2011). A statistical explanation of MaxEnt for ecologists. *Diversity and Distributions*, 17(1), 43–57. [doi:10.1111/j.1472-4642.2010.00725.x](https://doi.org/10.1111/j.1472-4642.2010.00725.x)
-            - **Continuous Boyce Index (CBI):**  
+            - **Practical Best-Practice Guidelines:**
+              Merow, C., Smith, M. J., & Silander, J. A. (2013). A practical guide to MaxEnt for modeling species' distributions: what it does, and why inputs and settings matter. *Ecography*, 36(10), 1058–1069. [doi:10.1111/j.1600-0587.2013.07872.x](https://doi.org/10.1111/j.1600-0587.2013.07872.x)
+            - **Continuous Boyce Index (CBI):**
               Hirzel, A. H., Le Lay, G., Helfer, V., Randin, C., & Guisan, A. (2006). Evaluating the ability of habitat suitability models to predict species presences: The Continuous Boyce Index. *Ecological Modelling*, 199(2), 142–152. [doi:10.1016/j.ecolmodel.2006.05.017](https://doi.org/10.1016/j.ecolmodel.2006.05.017)
-            - **Critique of Presence-Only ROC AUC:**  
+            - **True Skill Statistic (TSS):**
+              Allouche, O., Tsoar, A., & Kadmon, R. (2006). Assessing the accuracy of species distribution models: prevalence, kappa and the true skill statistic (TSS). *Journal of Applied Ecology*, 43(6), 1223–1232. [doi:10.1111/j.1365-2664.2006.01214.x](https://doi.org/10.1111/j.1365-2664.2006.01214.x)
+            - **Critique of Presence-Only ROC AUC:**
               Lobo, J. M., Jiménez-Valverde, A., & Real, R. (2008). AUC: a misleading measure of the performance of predictive distribution models. *Global Ecology and Biogeography*, 17(2), 145–151. [doi:10.1111/j.1466-8238.2007.00358.x](https://doi.org/10.1111/j.1466-8238.2007.00358.x)
-            - **Predictive Archaeological & Geographic Modeling:**  
-              Conolly, J., & Lake, M. (2006). *Geographical Information Systems in Archaeology*. Cambridge University Press.  
-              Verhagen, P., & Whitley, T. G. (2012). Integrating archaeological theory and predictive modelling. *Journal of Archaeological Method and Theory*, 19(1), 49–100.
+            - **Matching Metrics to Modeling Purpose:**
+              Guillera-Arroita, G., Lahoz-Monfort, J. J., Elith, J., et al. (2015). Is my species distribution model fit for purpose? Matching evaluation metrics to application needs. *Methods in Ecology and Evolution*, 6(8), 980–992. [doi:10.1111/2041-210X.12382](https://doi.org/10.1111/2041-210X.12382)
             """)
 
         with cite_tab3:
             st.markdown("""
-            #### Spatial Data & Basemap Tile Attributions
-            - **WorldClim 2 Bioclimatic Rasters:**  
-              Fick, S. E., & Hijmans, R. J. (2017). WorldClim 2: new 1-km spatial resolution climate surfaces for global land areas. *International Journal of Climatology*, 37(12), 4302–4315. [https://www.worldclim.org/](https://www.worldclim.org/)
-            - **USGS 3D Elevation Program (3DEP):**  
-              U.S. Geological Survey (USGS). Digital Elevation Models, Hydrography, and Shaded Relief. [https://www.usgs.gov/3dep](https://www.usgs.gov/3dep)
-            - **GBIF (Global Biodiversity Information Facility):**  
-              GBIF: The Global Biodiversity Information Facility. Occurrence records and museum specimens. [https://www.gbif.org/](https://www.gbif.org/)
-            - **OpenStreetMap & OpenTopoMap Tiles (Keyless, Public Access):**  
-              OpenStreetMap map tiles © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. OpenTopoMap contours and hillshading © [OpenTopoMap](https://opentopomap.org). High-reliability tile delivery with zero API token restrictions.
-            - **USGS The National Map (Public Domain):**  
-              USGS National Boundaries, Topography, and Orthoimagery MapServer tiles (U.S. Department of the Interior).
-            - **Esri ArcGIS Online Tile Services (Optional Authenticated):**  
-              Esri World Imagery & Topographic base layers © Esri, DeLorme, NAVTEQ, USGS, Intermap, iPC, NRCAN, METI. Requires user API token for authenticated queries.
+            #### Archaeological, Eco-Cultural & Spatial Data Sources
+            - **Eco-Cultural & Archaeological Niche Modeling:**
+              Banks, W. E., et al. (2008). Neanderthal extinction by competitive exclusion. *PLoS ONE*, 3(12), e3972. [doi:10.1371/journal.pone.0003972](https://doi.org/10.1371/journal.pone.0003972)
+            - **Great Lakes Eco-Cultural Niche Modeling:**
+              Howey, M. C. L., Palace, M. W., & McMichael, C. H. (2016). Evaluating eco-cultural niche modeling in archaeology: a case study from the western Great Lakes. *Journal of Archaeological Science*, 67, 43–56. [doi:10.1016/j.jas.2016.01.012](https://doi.org/10.1016/j.jas.2016.01.012)
+            - **Archaeological Predictive Theory & High-Altitude Settlement:**
+              Verhagen, P., & Whitley, T. G. (2012). Integrating archaeological theory and predictive modeling. *Journal of Archaeological Method and Theory*, 19(1), 49–100. | Rademaker, K., et al. (2014). Paleoindian settlement of the high-altitude Peruvian Andes. *Science*, 346(6208), 466–469. | Yaworsky, P. M., et al. (2020). Advancing predictive modeling in archaeology. *PLoS ONE*, 15(10), e0239424. | Conolly, J., & Lake, M. (2006). *Geographical Information Systems in Archaeology*. Cambridge University Press.
+            - **WorldClim 2 Bioclimatic Rasters:**
+              Fick, S. E., & Hijmans, R. J. (2017). WorldClim 2: new 1-km spatial resolution climate surfaces for global land areas. *International Journal of Climatology*, 37(12), 4302–4315. [doi:10.1002/joc.5086](https://doi.org/10.1002/joc.5086)
+            - **USGS 3D Elevation Program (3DEP) & The National Map:**
+              U.S. Geological Survey (USGS). Digital Elevation Models, Hydrography, and National Map Services. [https://www.usgs.gov/3dep](https://www.usgs.gov/3dep)
+            - **GBIF (Global Biodiversity Information Facility):**
+              GBIF occurrence records and Darwin Core biodiversity data. [https://www.gbif.org/](https://www.gbif.org/)
+            - **OpenStreetMap & OpenTopoMap Tiles (Keyless):**
+              OpenStreetMap © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors; OpenTopoMap © [OpenTopoMap](https://opentopomap.org).
             """)
 
         with cite_tab4:
             st.markdown("""
-            #### Core Computational Libraries & Licenses
-            - **Python 3.10+**: PSF License.
-            - **ReportLab**: Enterprise publication-grade PDF document rendering engine (BSD License).
-            - **python-docx**: Microsoft Word OpenXML (.docx) programmatic authoring library (MIT License).
-            - **Rasterio & GDAL**: Affine coordinate transformations, in-memory resampling, and GeoTIFF I/O (BSD License).
-            - **SciPy**: L-BFGS-B convex optimization and dual entropy solver (BSD License).
-            - **Scikit-Learn**: Machine learning utilities, cross-validation, and ROC metric evaluation (BSD License).
-            - **Folium & Leaflet.js**: Client-side interactive web GIS mapping (MIT / BSD-2-Clause).
-            - **Plotly & Matplotlib**: High-DPI scientific figures, interactive response curves, and diagnostic dashboards.
-            - **Streamlit**: Reactive real-time web application architecture (Apache 2.0).
+            #### Core Computational Libraries & Citations
+            - **NumPy** (Harris et al., 2020, *Nature*, doi:10.1038/s41586-020-2649-2)
+            - **SciPy** (Virtanen et al., 2020, *Nature Methods*, doi:10.1038/s41592-019-0686-2)
+            - **Scikit-Learn** (Pedregosa et al., 2011, *JMLR*, 12:2825–2830)
+            - **Matplotlib** (Hunter, 2007, *Computing in Science & Engineering*, doi:10.1109/MCSE.2007.55)
+            - **Rasterio & GDAL** (Gillies et al., 2013, Mapbox, BSD License)
+            - **dismo** (Hijmans, Phillips, Leathwick, & Elith, 2023, R package v1.3-14)
+            - **ReportLab** (ReportLab Europe Ltd., 2024, BSD License) & **python-docx** (Canny, 2024, MIT License)
+            - **Streamlit** (Streamlit Developers, 2020, Apache 2.0) & **Folium / Leaflet.js** (MIT / BSD-2-Clause)
             - **Official MaxEnt (maxent.jar v3.4.4)**: American Museum of Natural History (AMNH) & Phillips et al. (MIT License).
             """)
+
+        with cite_tab5:
+            custom_ref_list = [x.strip() for x in (meta_custom_refs or "").splitlines() if x.strip()]
+            st.markdown("\n".join(format_all_references(custom_ref_list)))
+            st.download_button(
+                "📥 Download Full Bibliography (.bib)",
+                data=export_bibtex_string(author_meta, clean_sp_name).encode("utf-8"),
+                file_name=f"{clean_sp_filename}_references.bib",
+                mime="application/x-bibtex",
+                key="btn_footer_bib"
+            )
 
     # --- FOOTER CREDITS ---
     st.markdown("---")
