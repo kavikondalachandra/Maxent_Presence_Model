@@ -1,4 +1,4 @@
-# MaxEnt Studio Pro 🌍
+# MaxEnt Studio Pro 🌍 5. [![DOI](https://zenodo.org/badge/github/1461142481.svg)](https://doi.org/10.5281/zenodo.24394116)
 ### Modern Species Distribution & Ecological Niche Modeling Suite
 
 > **Concept & Design by K S Chandra 2026 (Source: MaxEnt Java App)**
@@ -308,4 +308,3 @@ If you use MaxEnt Studio Pro in scientific research or publications, please cite
 2. **Phillips, S. J., & Dudík, M. (2008)**. *Modeling of species distributions with Maxent: new extensions and a comprehensive evaluation*. Ecography, 31(2), 161-175.
 3. **Phillips, S. J., et al. (2017)**. *Opening the black box: an open-source release of Maxent*. Ecography, 40(7), 887-893.
 4. **Hirzel, A. H., et al. (2006)**. *Evaluating the ability of habitat suitability models to predict species presences: Continuous Boyce Index*. Ecological Modelling, 199(2), 142-152.
-5. [![DOI](https://zenodo.org/badge/github/1461142481.svg)](https://doi.org/10.5281/zenodo.24394116)
