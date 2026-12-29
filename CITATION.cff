@@ -1,0 +1,48 @@
+cff-version: 1.2.0
+title: "MaxEnt Studio Pro: An Open-Source Dual-Engine GIS Framework for High-Resolution GeoTIFF Ingestion, In-Memory Raster Harmonization, and Interactive Presence-Only Modeling"
+message: "If you use MaxEnt Studio Pro in your research, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: "Chandra"
+    given-names: "K. S."
+    email: "kavikondalaschandra@gmail.com"
+    orcid: "https://orcid.org/0000-0002-0976-2058"
+    affiliation: "Autonomous Department of Ancient Indian History Culture and Archaeology, RTM Nagpur University, Nagpur, Maharashtra 440033, India"
+version: "1.0.1"
+date-released: "2026-12-29"
+doi: "10.5281/zenodo.24394116"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.24394116"
+    description: "Zenodo concept DOI representing all versions of MaxEnt Studio Pro"
+  - type: doi
+    value: "10.5281/zenodo.25744519"
+    description: "Zenodo DOI for release Maxent_Presence_Model_v1.0.1"
+license: "MIT"
+repository-code: "https://github.com/kavikondalachandra/Maxent_Presence_Model"
+url: "https://kavikondalachandra.github.io/Maxent_Presence_Model/"
+abstract: >-
+  MaxEnt Studio Pro is an open-source, full-stack computational GIS suite
+  designed to modernize Maximum Entropy (MaxEnt) presence-only spatial modeling.
+  It addresses key operational bottlenecks of legacy software by providing:
+  (1) automated in-memory affine snapping and bilinear reprojection for
+  multi-gigabyte GeoTIFF stacks (up to 2 GB), eliminating raster extent mismatch
+  crashes; (2) a dual-engine architecture supporting both the headless official
+  AMNH maxent.jar (v3.4.4) and a native pure-Python Scikit-Learn compatible
+  L-BFGS solver with hinge, quadratic, and product feature expansions; (3)
+  integrated presence-only validation metrics including the Continuous Boyce
+  Index (CBI) and True Skill Statistic (TSS); and (4) an interactive Leaflet/Folium
+  satellite web GIS interface with real-time decision cutoff filtering and
+  single-click publication-ready GIS exports.
+keywords:
+  - "maximum-entropy"
+  - "species-distribution-modeling"
+  - "ecological-niche-modeling"
+  - "continuous-boyce-index"
+  - "geotiff"
+  - "in-memory-raster-harmonization"
+  - "scikit-learn"
+  - "spatial-archaeology"
+  - "geoinformatics"
+  - "streamlit"
+  - "folium"
